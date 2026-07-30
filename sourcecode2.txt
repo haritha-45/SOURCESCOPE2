@@ -1,0 +1,1021 @@
+/* =====================================================================
+ * SourceScope : Intelligent Source Code Dependency Analysis Engine
+ * ---------------------------------------------------------------------
+ * A lightweight C/C++ project scanner that implements the core engine
+ * described in the SourceScope SRS:
+ *
+ *   FR-01  Project Import          -> scan <dir>
+ *   FR-02  File Scanning           -> recursive directory walk
+ *   FR-03  Code Parsing            -> lightweight tokenizer (no full AST)
+ *   FR-04  Symbol Extraction       -> functions, macros, includes
+ *   FR-05  Dependency Analysis     -> file includes + function calls
+ *   FR-06  Search Functionality    -> search <dir> <name>
+ *   FR-07  Visualization           -> report <dir> emits Graphviz .dot
+ *   FR-08  Impact Analysis         -> impact <dir> <name>
+ *   FR-09  Report Generation       -> report <dir> emits CSV + HTML
+ *
+ * Persistence (Module 7 - Database Management) is implemented as a set
+ * of CSV-backed tables under <project>/.sourcescope_db/, so that scan
+ * results survive across separate invocations of the tool, without
+ * requiring an external database engine.
+ *
+ * Build:   gcc -std=c11 -D_GNU_SOURCE -O2 -Wall -o sourcescope sourcescope.c
+ * Usage:   sourcescope scan   <project_dir>
+ *          sourcescope search <project_dir> <name>
+ *          sourcescope impact <project_dir> <name>
+ *          sourcescope report <project_dir>
+ * =====================================================================*/
+
+#define _GNU_SOURCE
+ 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <stdarg.h>
+#include <limits.h>
+ 
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+#endif
+ 
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+/* --------------------------------------------------------------------
+ * Dynamic array helper macro
+ * ------------------------------------------------------------------*/
+#define DA_ENSURE(arr, cnt, cap, type)                                   \
+    do {                                                                 \
+        if ((cnt) >= (cap)) {                                            \
+            (cap) = (cap) == 0 ? 64 : (cap) * 2;                         \
+            (arr) = (type *)realloc((arr), sizeof(type) * (size_t)(cap));\
+            if (!(arr)) { fprintf(stderr, "out of memory\n"); exit(1); } \
+        }                                                                 \
+    } while (0)
+
+/* --------------------------------------------------------------------
+ * Data model
+ * ------------------------------------------------------------------*/
+#define MAX_PATH_LEN   1024
+#define MAX_NAME_LEN   256
+
+typedef struct {
+    int  id;
+    char path[MAX_PATH_LEN];   /* path relative to project root */
+    char language[8];          /* "c" or "cpp" */
+    long size_bytes;
+    int  loc;                  /* lines of code */
+} FileRec;
+
+typedef enum { SYM_FUNCTION, SYM_MACRO } SymKind;
+
+typedef struct {
+    int     id;
+    char    name[MAX_NAME_LEN];
+    SymKind kind;
+    int     file_id;
+    int     line;
+} SymbolRec;
+
+/* file A includes file B */
+typedef struct {
+    int from_file_id;
+    int to_file_id;      /* -1 if the included header is external/unresolved */
+    char raw_include[MAX_NAME_LEN];
+} FileDep;
+
+/* function A calls function B */
+typedef struct {
+    int caller_id;   /* symbol id */
+    int callee_id;   /* symbol id */
+} CallDep;
+
+typedef struct {
+    char timestamp[32];
+    char level[8];     /* INFO / WARN / ERROR */
+    char message[512];
+} LogEntry;
+
+/* Global in-memory tables (loaded from / persisted to CSV) */
+static FileRec   *g_files = NULL;   static int g_file_cnt = 0, g_file_cap = 0;
+static SymbolRec *g_syms  = NULL;   static int g_sym_cnt  = 0, g_sym_cap  = 0;
+static FileDep    *g_fdeps = NULL;  static int g_fdep_cnt = 0, g_fdep_cap = 0;
+static CallDep    *g_cdeps = NULL;  static int g_cdep_cnt = 0, g_cdep_cap = 0;
+static LogEntry   *g_logs  = NULL;  static int g_log_cnt  = 0, g_log_cap  = 0;
+
+static char g_project_root[MAX_PATH_LEN];
+static char g_db_dir[MAX_PATH_LEN];
+
+/* --------------------------------------------------------------------
+ * Logging (Module 7 - Log Table)
+ * ------------------------------------------------------------------*/
+static void log_event(const char *level, const char *fmt, ...) {
+    DA_ENSURE(g_logs, g_log_cnt, g_log_cap, LogEntry);
+    LogEntry *e = &g_logs[g_log_cnt++];
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+    strftime(e->timestamp, sizeof(e->timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+    snprintf(e->level, sizeof(e->level), "%s", level);
+
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(e->message, sizeof(e->message), fmt, args);
+    va_end(args);
+}
+
+/* --------------------------------------------------------------------
+ * CSV helpers (Module 7 - persistence layer, stand-in for SQLite)
+ * ------------------------------------------------------------------*/
+static void csv_write_field(FILE *f, const char *s) {
+    int needs_quotes = strchr(s, ',') || strchr(s, '"') || strchr(s, '\n');
+    if (!needs_quotes) { fputs(s, f); return; }
+    fputc('"', f);
+    for (const char *p = s; *p; p++) {
+        if (*p == '"') fputc('"', f);
+        fputc(*p, f);
+    }
+    fputc('"', f);
+}
+
+/* Minimal CSV line reader (handles quoted fields) */
+static int csv_read_line(FILE *f, char fields[][MAX_PATH_LEN], int max_fields) {
+    char line[4096];
+    if (!fgets(line, sizeof(line), f)) return -1;
+    int nf = 0, len = (int)strlen(line);
+    while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = '\0';
+    int pos = 0;
+    while (pos <= len && nf < max_fields) {
+        char buf[MAX_PATH_LEN]; int bi = 0;
+        if (line[pos] == '"') {
+            pos++;
+            while (pos < len) {
+                if (line[pos] == '"' && line[pos+1] == '"') {
+                    if (bi < (int)sizeof(buf) - 1) buf[bi++] = '"';
+                    pos += 2;
+                } else if (line[pos] == '"') {
+                    pos++; break;
+                } else {
+                    if (bi < (int)sizeof(buf) - 1) buf[bi++] = line[pos];
+                    pos++;
+                }
+            }
+            if (pos < len && line[pos] == ',') pos++;
+        } else {
+            while (pos < len && line[pos] != ',') {
+                if (bi < (int)sizeof(buf) - 1) buf[bi++] = line[pos];
+                pos++;
+            }
+            if (pos < len && line[pos] == ',') pos++;
+        }
+        buf[bi] = '\0';
+        strncpy(fields[nf++], buf, MAX_PATH_LEN - 1);
+        fields[nf-1][MAX_PATH_LEN - 1] = '\0';
+        if (pos >= len) break;
+    }
+    return nf;
+}
+
+static void ensure_db_dir(void)
+{
+#ifdef _WIN32
+    snprintf(g_db_dir, sizeof(g_db_dir), "%s\\.sourcescope_db", g_project_root);
+    _mkdir(g_db_dir);
+#else
+    snprintf(g_db_dir, sizeof(g_db_dir), "%s/.sourcescope_db", g_project_root);
+    mkdir(g_db_dir, 0755);
+#endif
+}
+
+static void save_tables(void) {
+    char p[MAX_PATH_LEN];
+    FILE *f;
+
+    snprintf(p, sizeof(p), "%s/files.csv", g_db_dir);
+    f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    fprintf(f, "id,path,language,size_bytes,loc\n");
+    for (int i = 0; i < g_file_cnt; i++) {
+        FileRec *r = &g_files[i];
+        fprintf(f, "%d,", r->id); csv_write_field(f, r->path);
+        fprintf(f, ",%s,%ld,%d\n", r->language, r->size_bytes, r->loc);
+    }
+    fclose(f);
+
+    snprintf(p, sizeof(p), "%s/symbols.csv", g_db_dir);
+    f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    fprintf(f, "id,name,kind,file_id,line\n");
+    for (int i = 0; i < g_sym_cnt; i++) {
+        SymbolRec *s = &g_syms[i];
+        fprintf(f, "%d,", s->id); csv_write_field(f, s->name);
+        fprintf(f, ",%s,%d,%d\n", s->kind == SYM_FUNCTION ? "function" : "macro", s->file_id, s->line);
+    }
+    fclose(f);
+
+    snprintf(p, sizeof(p), "%s/file_deps.csv", g_db_dir);
+    f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    fprintf(f, "from_file_id,to_file_id,raw_include\n");
+    for (int i = 0; i < g_fdep_cnt; i++) {
+        FileDep *d = &g_fdeps[i];
+        fprintf(f, "%d,%d,", d->from_file_id, d->to_file_id);
+        csv_write_field(f, d->raw_include);
+        fprintf(f, "\n");
+    }
+    fclose(f);
+
+    snprintf(p, sizeof(p), "%s/call_deps.csv", g_db_dir);
+    f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    fprintf(f, "caller_id,callee_id\n");
+    for (int i = 0; i < g_cdep_cnt; i++)
+        fprintf(f, "%d,%d\n", g_cdeps[i].caller_id, g_cdeps[i].callee_id);
+    fclose(f);
+
+    snprintf(p, sizeof(p), "%s/log.csv", g_db_dir);
+    f = fopen(p, "a");
+    if (!f) { log_event("ERROR", "cannot open for append: %s", p); return; }
+    for (int i = 0; i < g_log_cnt; i++) {
+        LogEntry *e = &g_logs[i];
+        fprintf(f, "%s,%s,", e->timestamp, e->level);
+        csv_write_field(f, e->message);
+        fprintf(f, "\n");
+    }
+    fclose(f);
+}
+
+static int load_tables(void) {
+    char p[MAX_PATH_LEN];
+    FILE *f;
+    char fld[8][MAX_PATH_LEN];
+
+    snprintf(p, sizeof(p), "%s/files.csv", g_db_dir);
+    f = fopen(p, "r");
+    if (!f) return 0; /* no existing db */
+    csv_read_line(f, fld, 8); /* skip header */
+    while (csv_read_line(f, fld, 8) >= 4) {
+        DA_ENSURE(g_files, g_file_cnt, g_file_cap, FileRec);
+        FileRec *r = &g_files[g_file_cnt++];
+        r->id = atoi(fld[0]);
+        strncpy(r->path, fld[1], MAX_PATH_LEN - 1);
+        strncpy(r->language, fld[2], sizeof(r->language) - 1);
+        r->size_bytes = atol(fld[3]);
+        r->loc = atoi(fld[4]);
+    }
+    fclose(f);
+
+    snprintf(p, sizeof(p), "%s/symbols.csv", g_db_dir);
+    f = fopen(p, "r");
+    if (f) {
+        csv_read_line(f, fld, 8);
+        while (csv_read_line(f, fld, 8) >= 4) {
+            DA_ENSURE(g_syms, g_sym_cnt, g_sym_cap, SymbolRec);
+            SymbolRec *s = &g_syms[g_sym_cnt++];
+            s->id = atoi(fld[0]);
+            strncpy(s->name, fld[1], MAX_NAME_LEN - 1);
+            s->kind = strcmp(fld[2], "function") == 0 ? SYM_FUNCTION : SYM_MACRO;
+            s->file_id = atoi(fld[3]);
+            s->line = atoi(fld[4]);
+        }
+        fclose(f);
+    }
+
+    snprintf(p, sizeof(p), "%s/file_deps.csv", g_db_dir);
+    f = fopen(p, "r");
+    if (f) {
+        csv_read_line(f, fld, 8);
+        while (csv_read_line(f, fld, 8) >= 2) {
+            DA_ENSURE(g_fdeps, g_fdep_cnt, g_fdep_cap, FileDep);
+            FileDep *d = &g_fdeps[g_fdep_cnt++];
+            d->from_file_id = atoi(fld[0]);
+            d->to_file_id = atoi(fld[1]);
+            strncpy(d->raw_include, fld[2], MAX_NAME_LEN - 1);
+        }
+        fclose(f);
+    }
+
+    snprintf(p, sizeof(p), "%s/call_deps.csv", g_db_dir);
+    f = fopen(p, "r");
+    if (f) {
+        csv_read_line(f, fld, 8);
+        while (csv_read_line(f, fld, 8) >= 2) {
+            DA_ENSURE(g_cdeps, g_cdep_cnt, g_cdep_cap, CallDep);
+            CallDep *c = &g_cdeps[g_cdep_cnt++];
+            c->caller_id = atoi(fld[0]);
+            c->callee_id = atoi(fld[1]);
+        }
+        fclose(f);
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------------
+ * FR-02  File Scanning : recursive directory walk
+ * ------------------------------------------------------------------*/
+static int is_source_file(const char *name) {
+    const char *ext = strrchr(name, '.');
+    if (!ext) return 0;
+    return strcmp(ext, ".c") == 0 || strcmp(ext, ".h") == 0 ||
+           strcmp(ext, ".cpp") == 0 || strcmp(ext, ".hpp") == 0 ||
+           strcmp(ext, ".cc") == 0 || strcmp(ext, ".cxx") == 0;
+}
+
+typedef void (*file_cb)(const char *full_path, const char *rel_path);
+
+static void walk_dir(const char *base_root, const char *dir, file_cb cb) {
+    DIR *d = opendir(dir);
+    if (!d) { log_event("ERROR", "cannot open directory: %s", dir); return; }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (strcmp(ent->d_name, ".sourcescope_db") == 0) continue;
+        char full[MAX_PATH_LEN];
+        snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) { log_event("WARN", "stat failed: %s", full); continue; }
+        if (S_ISDIR(st.st_mode)) {
+            walk_dir(base_root, full, cb);
+        } else if (S_ISREG(st.st_mode) && is_source_file(ent->d_name)) {
+            const char *rel = full + strlen(base_root);
+            while (*rel == '/') rel++;
+            cb(full, rel);
+        }
+    }
+    closedir(d);
+}
+
+/* --------------------------------------------------------------------
+ * Symbol table helpers
+ * ------------------------------------------------------------------*/
+static int find_file_id_by_path(const char *rel_path) {
+    for (int i = 0; i < g_file_cnt; i++)
+        if (strcmp(g_files[i].path, rel_path) == 0) return g_files[i].id;
+    return -1;
+}
+
+/* Best-effort resolution: match an #include target against known project
+ * files by basename (handles "foo.h" vs "sub/foo.h" style differences). */
+static int resolve_include_to_file(const char *include_name) {
+    const char *base = strrchr(include_name, '/');
+    base = base ? base + 1 : include_name;
+    for (int i = 0; i < g_file_cnt; i++) {
+        const char *fb = strrchr(g_files[i].path, '/');
+        fb = fb ? fb + 1 : g_files[i].path;
+        if (strcmp(fb, base) == 0) return g_files[i].id;
+    }
+    return -1;
+}
+
+static int find_symbol_id_by_name(const char *name, SymKind kind) {
+    for (int i = 0; i < g_sym_cnt; i++)
+        if (g_syms[i].kind == kind && strcmp(g_syms[i].name, name) == 0) return g_syms[i].id;
+    return -1;
+}
+
+/* --------------------------------------------------------------------
+ * FR-03 / FR-04  Code Parsing & Symbol Extraction
+ * Heuristic single-pass-per-file lexer: not a full AST, but robust
+ * enough to extract #include, #define, and top-level function
+ * definitions with reasonable accuracy on typical C/C++ code.
+ * ------------------------------------------------------------------*/
+static const char *C_KEYWORDS[] = {
+    "if","for","while","switch","return","sizeof","else","do",
+    "typedef","struct","union","enum","static","const","void",
+    "int","char","float","double","long","short","unsigned","signed",
+    NULL
+};
+
+static int is_keyword(const char *w) {
+    for (int i = 0; C_KEYWORDS[i]; i++)
+        if (strcmp(w, C_KEYWORDS[i]) == 0) return 1;
+    return 0;
+}
+
+static int is_ident_char(int c) { return isalnum(c) || c == '_'; }
+
+/* Extracted per-file, kept only for pass-2 call analysis */
+typedef struct {
+    int  symbol_id;
+    int  file_id;               /* which file's buffer body_start/end refer to */
+    long body_start, body_end; /* byte offsets into that file's buffer */
+} FuncSpan;
+
+static FuncSpan *g_spans = NULL; static int g_span_cnt = 0, g_span_cap = 0;
+static char **g_file_bufs = NULL; /* parallel to g_files, source text cache */
+
+static char *read_whole_file(const char *path, long *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = (char *)malloc((size_t)len + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)len, f);
+    buf[rd] = '\0';
+    fclose(f);
+    if (out_len) *out_len = (long)rd;
+    return buf;
+}
+
+static int count_lines_up_to(const char *buf, long offset) {
+    int line = 1;
+    for (long i = 0; i < offset; i++) if (buf[i] == '\n') line++;
+    return line;
+}
+
+static int next_symbol_id(void) { return g_sym_cnt + 1; }
+static int next_file_id(void)   { return g_file_cnt + 1; }
+
+static void parse_file(int file_id, const char *buf, long len, const char *rel_path) {
+    long i = 0;
+    int brace_depth = 0;
+    /* naive state: are we at "top level" i.e. brace_depth==0 */
+    while (i < len) {
+        /* Skip whitespace */
+        if (isspace((unsigned char)buf[i])) { i++; continue; }
+
+        /* Skip line comments */
+        if (buf[i] == '/' && i + 1 < len && buf[i+1] == '/') {
+            while (i < len && buf[i] != '\n') i++;
+            continue;
+        }
+        /* Skip block comments */
+        if (buf[i] == '/' && i + 1 < len && buf[i+1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(buf[i] == '*' && buf[i+1] == '/')) i++;
+            i += 2;
+            continue;
+        }
+        /* Skip string / char literals so braces inside them don't confuse us */
+        if (buf[i] == '"' || buf[i] == '\'') {
+            char q = buf[i]; i++;
+            while (i < len && buf[i] != q) { if (buf[i] == '\\') i++; i++; }
+            i++;
+            continue;
+        }
+
+        /* Preprocessor directives (only meaningful at true top level) */
+        if (buf[i] == '#' && brace_depth == 0) {
+            long line_start = i;
+            long line_end = line_start;
+            while (line_end < len && buf[line_end] != '\n') line_end++;
+            char line[1024];
+            long ll = line_end - line_start;
+            if (ll >= (long)sizeof(line)) ll = sizeof(line) - 1;
+            memcpy(line, buf + line_start, (size_t)ll);
+            line[ll] = '\0';
+
+            if (strncmp(line, "#include", 8) == 0) {
+                char *start = strpbrk(line, "\"<");
+                if (start) {
+                    char close = (*start == '"') ? '"' : '>';
+                    char *end = strchr(start + 1, close);
+                    if (end) {
+                        char inc[MAX_NAME_LEN];
+                        long n = end - (start + 1);
+                        if (n >= (long)sizeof(inc)) n = sizeof(inc) - 1;
+                        memcpy(inc, start + 1, (size_t)n);
+                        inc[n] = '\0';
+                        DA_ENSURE(g_fdeps, g_fdep_cnt, g_fdep_cap, FileDep);
+                        FileDep *d = &g_fdeps[g_fdep_cnt++];
+                        d->from_file_id = file_id;
+                        d->to_file_id = -1; /* resolved in a later pass */
+                        strncpy(d->raw_include, inc, MAX_NAME_LEN - 1);
+                    }
+                }
+            } else if (strncmp(line, "#define", 7) == 0) {
+                char macro_name[MAX_NAME_LEN] = {0};
+                sscanf(line, "#define %255s", macro_name);
+                /* strip a trailing '(' if it's a function-like macro */
+                char *paren = strchr(macro_name, '(');
+                if (paren) *paren = '\0';
+                if (macro_name[0]) {
+                    DA_ENSURE(g_syms, g_sym_cnt, g_sym_cap, SymbolRec);
+                    SymbolRec *s = &g_syms[g_sym_cnt++];
+                    s->id = next_symbol_id();
+                    strncpy(s->name, macro_name, MAX_NAME_LEN - 1);
+                    s->kind = SYM_MACRO;
+                    s->file_id = file_id;
+                    s->line = count_lines_up_to(buf, line_start);
+                }
+            }
+            i = line_end;
+            continue;
+        }
+
+        /* Track brace depth */
+        if (buf[i] == '{') { brace_depth++; i++; continue; }
+        if (buf[i] == '}') { if (brace_depth > 0) brace_depth--; i++; continue; }
+
+        /* Candidate function definition at top level:
+         *   <ident> ( ... )  { ... }
+         * We look for an identifier immediately followed (after optional
+         * whitespace) by '(' whose matching ')' is followed (after
+         * whitespace/newlines, ignoring a trailing 'const'/'noexcept') by '{'.
+         */
+        if (brace_depth == 0 && (isalpha((unsigned char)buf[i]) || buf[i] == '_')) {
+            long id_start = i;
+            while (i < len && is_ident_char((unsigned char)buf[i])) i++;
+            long id_end = i;
+            char ident[MAX_NAME_LEN];
+            long idlen = id_end - id_start;
+            if (idlen >= (long)sizeof(ident)) idlen = sizeof(ident) - 1;
+            memcpy(ident, buf + id_start, (size_t)idlen);
+            ident[idlen] = '\0';
+
+            long j = i;
+            while (j < len && isspace((unsigned char)buf[j])) j++;
+
+            if (j < len && buf[j] == '(' && !is_keyword(ident)) {
+                /* find matching ')' */
+                int depth = 1; long k = j + 1;
+                while (k < len && depth > 0) {
+                    if (buf[k] == '(') depth++;
+                    else if (buf[k] == ')') depth--;
+                    k++;
+                }
+                long after_paren = k;
+                long m = after_paren;
+                while (m < len && (isspace((unsigned char)buf[m]) ||
+                                    isalpha((unsigned char)buf[m]) || buf[m] == '_')) {
+                    /* allow trailing qualifiers like 'const' between ) and { */
+                    if (isspace((unsigned char)buf[m])) { m++; continue; }
+                    long q = m;
+                    while (q < len && is_ident_char((unsigned char)buf[q])) q++;
+                    m = q;
+                }
+                if (m < len && buf[m] == '{') {
+                    /* This is a function DEFINITION (has a body), not a
+                     * prototype (which would end in ';'). Record symbol. */
+                    DA_ENSURE(g_syms, g_sym_cnt, g_sym_cap, SymbolRec);
+                    SymbolRec *s = &g_syms[g_sym_cnt++];
+                    s->id = next_symbol_id();
+                    strncpy(s->name, ident, MAX_NAME_LEN - 1);
+                    s->kind = SYM_FUNCTION;
+                    s->file_id = file_id;
+                    s->line = count_lines_up_to(buf, id_start);
+
+                    /* find end of body for call-graph pass */
+                    int bdepth = 1; long b = m + 1;
+                    while (b < len && bdepth > 0) {
+                        if (buf[b] == '{') bdepth++;
+                        else if (buf[b] == '}') bdepth--;
+                        b++;
+                    }
+                    DA_ENSURE(g_spans, g_span_cnt, g_span_cap, FuncSpan);
+                    FuncSpan *sp = &g_spans[g_span_cnt++];
+                    sp->symbol_id = s->id;
+                    sp->file_id = file_id;
+                    sp->body_start = m + 1;
+                    sp->body_end = b - 1;
+
+                    i = b; /* skip past the function body entirely */
+                    continue;
+                }
+            }
+            i = id_end;
+            continue;
+        }
+        i++;
+    }
+    (void)rel_path;
+}
+
+/* Pass 2: within each recorded function body, look for calls to other
+ * known functions (identifier immediately followed by '(') */
+static char *buf_for_file_id(int file_id) {
+    for (int i = 0; i < g_file_cnt; i++)
+        if (g_files[i].id == file_id) return g_file_bufs[i];
+    return NULL;
+}
+
+static void extract_call_deps(void) {
+    for (int si = 0; si < g_span_cnt; si++) {
+        FuncSpan *sp = &g_spans[si];
+        char *buf = buf_for_file_id(sp->file_id);
+        if (!buf) continue;
+        long i = sp->body_start;
+        long end = sp->body_end;
+        if (end <= i) continue;
+        while (i < end) {
+            if (isalpha((unsigned char)buf[i]) || buf[i] == '_') {
+                long start = i;
+                while (i < end && is_ident_char((unsigned char)buf[i])) i++;
+                char ident[MAX_NAME_LEN];
+                long l = i - start;
+                if (l >= (long)sizeof(ident)) l = sizeof(ident) - 1;
+                memcpy(ident, buf + start, (size_t)l);
+                ident[l] = '\0';
+                long j = i;
+                while (j < end && isspace((unsigned char)buf[j])) j++;
+                if (j < end && buf[j] == '(' && !is_keyword(ident)) {
+                    int callee_id = find_symbol_id_by_name(ident, SYM_FUNCTION);
+                    if (callee_id != -1 && callee_id != sp->symbol_id) {
+                        DA_ENSURE(g_cdeps, g_cdep_cnt, g_cdep_cap, CallDep);
+                        CallDep *c = &g_cdeps[g_cdep_cnt++];
+                        c->caller_id = sp->symbol_id;
+                        c->callee_id = callee_id;
+                    }
+                }
+            } else i++;
+        }
+    }
+}
+
+/* --------------------------------------------------------------------
+ * scan command driver
+ * ------------------------------------------------------------------*/
+static void scan_cb(const char *full_path, const char *rel_path) {
+    long len = 0;
+    char *buf = read_whole_file(full_path, &len);
+    if (!buf) { log_event("ERROR", "failed to read file: %s", rel_path); return; }
+
+    DA_ENSURE(g_files, g_file_cnt, g_file_cap, FileRec);
+    FileRec *r = &g_files[g_file_cnt++];
+    r->id = next_file_id();
+    strncpy(r->path, rel_path, MAX_PATH_LEN - 1);
+    const char *ext = strrchr(rel_path, '.');
+    strncpy(r->language, (ext && (strcmp(ext, ".cpp") == 0 || strcmp(ext, ".hpp") == 0 ||
+             strcmp(ext, ".cc") == 0 || strcmp(ext, ".cxx") == 0)) ? "cpp" : "c", sizeof(r->language) - 1);
+    r->size_bytes = len;
+    int loc = 0;
+    for (long k = 0; k < len; k++) if (buf[k] == '\n') loc++;
+    r->loc = loc;
+
+    /* Parsing continues even if a file has malformed/unbalanced braces:
+     * the heuristic scanner never aborts on unexpected input (Reliability
+     * NFR: "continue processing even if individual files contain syntax
+     * errors"). */
+    parse_file(r->id, buf, len, rel_path);
+    log_event("INFO", "scanned %s (%d LOC)", rel_path, loc);
+
+    /* keep buffer around for the call-graph pass */
+    char **tmp_bufs = (char **)realloc(g_file_bufs, sizeof(char *) * (size_t)g_file_cnt);
+    if (!tmp_bufs) {
+        fprintf(stderr, "out of memory\n");
+        free(buf);
+        exit(1);
+    }
+    g_file_bufs = tmp_bufs;
+    g_file_bufs[g_file_cnt - 1] = buf;
+}
+
+static void resolve_includes(void) {
+    for (int i = 0; i < g_fdep_cnt; i++) {
+        if (g_fdeps[i].to_file_id == -1)
+            g_fdeps[i].to_file_id = resolve_include_to_file(g_fdeps[i].raw_include);
+    }
+}
+
+static void cmd_scan(const char *dir) {
+    printf("Scanning project: %s\n", dir);
+    walk_dir(dir, dir, scan_cb);
+    resolve_includes();
+    extract_call_deps();
+    save_tables();
+    printf("Done.\n");
+    int fn_count = 0, macro_count = 0;
+    for (int i = 0; i < g_sym_cnt; i++) {
+        if (g_syms[i].kind == SYM_FUNCTION) fn_count++; else macro_count++;
+    }
+    printf("  Files scanned   : %d\n", g_file_cnt);
+    printf("  Functions found : %d\n", fn_count);
+    printf("  Macros found    : %d\n", macro_count);
+    printf("  File includes   : %d\n", g_fdep_cnt);
+    printf("  Function calls  : %d\n", g_cdep_cnt);
+    printf("  Database        : %s\n", g_db_dir);
+}
+
+/* --------------------------------------------------------------------
+ * FR-06  Search Functionality
+ * ------------------------------------------------------------------*/
+static void cmd_search(const char *query) {
+    int found = 0;
+    printf("Search results for \"%s\":\n", query);
+    for (int i = 0; i < g_file_cnt; i++) {
+        if (strstr(g_files[i].path, query)) {
+            printf("  [file]     %-40s (%d LOC)\n", g_files[i].path, g_files[i].loc);
+            found++;
+        }
+    }
+    for (int i = 0; i < g_sym_cnt; i++) {
+        if (strstr(g_syms[i].name, query)) {
+            const char *file_path = "?";
+            for (int j = 0; j < g_file_cnt; j++)
+                if (g_files[j].id == g_syms[i].file_id) file_path = g_files[j].path;
+            printf("  [%-8s] %-30s in %s:%d\n",
+                   g_syms[i].kind == SYM_FUNCTION ? "function" : "macro",
+                   g_syms[i].name, file_path, g_syms[i].line);
+            found++;
+        }
+    }
+    if (!found) printf("  (no matches)\n");
+}
+
+/* --------------------------------------------------------------------
+ * FR-08  Impact Analysis : reverse dependency traversal
+ * ------------------------------------------------------------------*/
+static void impact_function(int target_id, int *visited, int depth) {
+    for (int i = 0; i < g_cdep_cnt; i++) {
+        if (g_cdeps[i].callee_id == target_id && !visited[g_cdeps[i].caller_id]) {
+            visited[g_cdeps[i].caller_id] = 1;
+            SymbolRec *caller = NULL;
+            for (int j = 0; j < g_sym_cnt; j++) if (g_syms[j].id == g_cdeps[i].caller_id) caller = &g_syms[j];
+            if (caller) {
+                for (int k = 0; k < depth; k++) printf("  ");
+                printf("-> called by %s (line %d)\n", caller->name, caller->line);
+                impact_function(caller->id, visited, depth + 1);
+            }
+        }
+    }
+}
+
+static void impact_file(int target_id, int *visited, int depth) {
+    for (int i = 0; i < g_fdep_cnt; i++) {
+        if (g_fdeps[i].to_file_id == target_id && !visited[g_fdeps[i].from_file_id]) {
+            visited[g_fdeps[i].from_file_id] = 1;
+            const char *path = "?";
+            for (int j = 0; j < g_file_cnt; j++) if (g_files[j].id == g_fdeps[i].from_file_id) path = g_files[j].path;
+            for (int k = 0; k < depth; k++) printf("  ");
+            printf("-> included by %s\n", path);
+            impact_file(g_fdeps[i].from_file_id, visited, depth + 1);
+        }
+    }
+}
+
+static void cmd_impact(const char *name) {
+    int fn_id = find_symbol_id_by_name(name, SYM_FUNCTION);
+    int file_id = find_file_id_by_path(name);
+    if (fn_id == -1 && file_id == -1) {
+        /* also try matching file by basename */
+        for (int i = 0; i < g_file_cnt; i++) {
+            const char *b = strrchr(g_files[i].path, '/');
+            b = b ? b + 1 : g_files[i].path;
+            if (strcmp(b, name) == 0) { file_id = g_files[i].id; break; }
+        }
+    }
+    if (fn_id == -1 && file_id == -1) {
+        printf("No function or file named \"%s\" found. Run 'scan' first?\n", name);
+        return;
+    }
+    int *visited = (int *)calloc((size_t)(g_sym_cnt + g_file_cnt + 2), sizeof(int));
+    if (fn_id != -1) {
+        printf("Impact analysis for function \"%s\":\n", name);
+        impact_function(fn_id, visited, 1);
+    }
+    if (file_id != -1) {
+        printf("Impact analysis for file \"%s\":\n", name);
+        impact_file(file_id, visited, 1);
+    }
+    free(visited);
+}
+
+/* --------------------------------------------------------------------
+ * Circular dependency detection (file include graph)
+ * ------------------------------------------------------------------*/
+static int detect_cycle_util(int node, int *color, FILE *out) {
+    /* color: 0 = white, 1 = gray (on stack), 2 = black (done) */
+    color[node] = 1;
+    for (int i = 0; i < g_fdep_cnt; i++) {
+        if (g_fdeps[i].from_file_id != node || g_fdeps[i].to_file_id == -1) continue;
+        int to = g_fdeps[i].to_file_id;
+        if (color[to] == 1) {
+            const char *a = "?", *b = "?";
+            for (int j = 0; j < g_file_cnt; j++) {
+                if (g_files[j].id == node) a = g_files[j].path;
+                if (g_files[j].id == to) b = g_files[j].path;
+            }
+            fprintf(out, "  CIRCULAR: %s <-> %s\n", a, b);
+        } else if (color[to] == 0) {
+            detect_cycle_util(to, color, out);
+        }
+    }
+    color[node] = 2;
+    return 0;
+}
+
+/* --------------------------------------------------------------------
+ * FR-07 / FR-09  Visualization & Report Generation
+ * ------------------------------------------------------------------*/
+static void cmd_report(const char *dir) {
+    char p[MAX_PATH_LEN];
+
+    /* --- summary.csv --- */
+    snprintf(p, sizeof(p), "%s/report_summary.csv", g_db_dir);
+    FILE *f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    fprintf(f, "metric,value\n");
+    fprintf(f, "files,%d\n", g_file_cnt);
+    int fn_count = 0, macro_count = 0;
+    for (int i = 0; i < g_sym_cnt; i++) {
+        if (g_syms[i].kind == SYM_FUNCTION) fn_count++; else macro_count++;
+    }
+    fprintf(f, "functions,%d\n", fn_count);
+    fprintf(f, "macros,%d\n", macro_count);
+    fprintf(f, "file_includes,%d\n", g_fdep_cnt);
+    fprintf(f, "function_calls,%d\n", g_cdep_cnt);
+    fclose(f);
+
+    /* --- call_graph.dot (FR-07 Visualization) --- */
+    snprintf(p, sizeof(p), "%s/call_graph.dot", g_db_dir);
+    f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    fprintf(f, "digraph CallGraph {\n  rankdir=LR;\n  node [shape=box, fontname=\"Helvetica\"];\n");
+    for (int i = 0; i < g_cdep_cnt; i++) {
+        const char *a = "?", *b = "?";
+        for (int j = 0; j < g_sym_cnt; j++) {
+            if (g_syms[j].id == g_cdeps[i].caller_id) a = g_syms[j].name;
+            if (g_syms[j].id == g_cdeps[i].callee_id) b = g_syms[j].name;
+        }
+        fprintf(f, "  \"%s\" -> \"%s\";\n", a, b);
+    }
+    fprintf(f, "}\n");
+    fclose(f);
+
+    /* --- dependency_graph.dot (file include graph) --- */
+    snprintf(p, sizeof(p), "%s/dependency_graph.dot", g_db_dir);
+    f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    fprintf(f, "digraph FileDependencies {\n  rankdir=LR;\n  node [shape=note, fontname=\"Helvetica\"];\n");
+    for (int i = 0; i < g_fdep_cnt; i++) {
+        if (g_fdeps[i].to_file_id == -1) continue;
+        const char *a = "?", *b = "?";
+        for (int j = 0; j < g_file_cnt; j++) {
+            if (g_files[j].id == g_fdeps[i].from_file_id) a = g_files[j].path;
+            if (g_files[j].id == g_fdeps[i].to_file_id) b = g_files[j].path;
+        }
+        fprintf(f, "  \"%s\" -> \"%s\";\n", a, b);
+    }
+    fprintf(f, "}\n");
+    fclose(f);
+
+    /* --- circular dependency report --- */
+    snprintf(p, sizeof(p), "%s/circular_dependencies.txt", g_db_dir);
+    f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    int *color = (int *)calloc((size_t)(g_file_cnt + 2), sizeof(int));
+    for (int i = 0; i < g_file_cnt; i++)
+        if (color[g_files[i].id] == 0) detect_cycle_util(g_files[i].id, color, f);
+    free(color);
+    fclose(f);
+
+    /* --- HTML report (FR-09) --- */
+    snprintf(p, sizeof(p), "%s/report.html", g_db_dir);
+    f = fopen(p, "w");
+    if (!f) { log_event("ERROR", "cannot open for write: %s", p); return; }
+    fprintf(f,
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<title>SourceScope Report</title>"
+        "<style>body{font-family:Helvetica,Arial,sans-serif;margin:2rem;color:#222}"
+        "table{border-collapse:collapse;width:100%%;margin-bottom:2rem}"
+        "th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;font-size:14px}"
+        "th{background:#2d2d3a;color:#fff}h1{color:#2d2d3a}"
+        "h2{border-bottom:2px solid #2d2d3a;padding-bottom:4px}</style></head><body>");
+    fprintf(f, "<h1>SourceScope Dependency Report</h1>");
+    fprintf(f, "<p>Project: %s</p>", dir);
+    fprintf(f, "<h2>Summary</h2><table><tr><th>Metric</th><th>Value</th></tr>");
+    fprintf(f, "<tr><td>Files</td><td>%d</td></tr>", g_file_cnt);
+    fprintf(f, "<tr><td>Functions</td><td>%d</td></tr>", fn_count);
+    fprintf(f, "<tr><td>Macros</td><td>%d</td></tr>", macro_count);
+    fprintf(f, "<tr><td>File includes</td><td>%d</td></tr>", g_fdep_cnt);
+    fprintf(f, "<tr><td>Function calls</td><td>%d</td></tr></table>", g_cdep_cnt);
+
+    fprintf(f, "<h2>Files</h2><table><tr><th>Path</th><th>Language</th><th>LOC</th></tr>");
+    for (int i = 0; i < g_file_cnt; i++)
+        fprintf(f, "<tr><td>%s</td><td>%s</td><td>%d</td></tr>",
+                g_files[i].path, g_files[i].language, g_files[i].loc);
+    fprintf(f, "</table>");
+
+    fprintf(f, "<h2>Functions</h2><table><tr><th>Name</th><th>File</th><th>Line</th></tr>");
+    for (int i = 0; i < g_sym_cnt; i++) {
+        if (g_syms[i].kind != SYM_FUNCTION) continue;
+        const char *path = "?";
+        for (int j = 0; j < g_file_cnt; j++) if (g_files[j].id == g_syms[i].file_id) path = g_files[j].path;
+        fprintf(f, "<tr><td>%s</td><td>%s</td><td>%d</td></tr>", g_syms[i].name, path, g_syms[i].line);
+    }
+    fprintf(f, "</table>");
+
+    fprintf(f, "<h2>File Dependencies (#include)</h2><table><tr><th>From</th><th>To</th><th>Raw</th></tr>");
+#ifdef _WIN32
+#include <direct.h>
+#include <stdlib.h>
+#endif
+    for (int i = 0; i < g_fdep_cnt; i++) {
+        const char *a = "?", *b = "(external/unresolved)";
+        for (int j = 0; j < g_file_cnt; j++) {
+            if (g_files[j].id == g_fdeps[i].from_file_id) a = g_files[j].path;
+            if (g_fdeps[i].to_file_id != -1 && g_files[j].id == g_fdeps[i].to_file_id) b = g_files[j].path;
+        }
+        fprintf(f, "<tr><td>%s</td><td>%s</td><td>%s</td></tr>", a, b, g_fdeps[i].raw_include);
+    }
+    fprintf(f, "</table>");
+
+    fprintf(f, "<p><em>Graphviz sources also generated: call_graph.dot, "
+               "dependency_graph.dot â€? render with <code>dot -Tpng call_graph.dot -o call_graph.png</code>.</em></p>");
+    fprintf(f, "</body></html>");
+    fclose(f);
+
+    printf("Report generated in: %s\n", g_db_dir);
+    printf("  report.html\n  report_summary.csv\n  call_graph.dot\n  dependency_graph.dot\n  circular_dependencies.txt\n");
+}
+
+/* --------------------------------------------------------------------
+ * Cleanup: release all globally-allocated tables and cached file
+ * buffers. Called once before process exit so tools like valgrind
+ * (--leak-check=full --show-leak-kinds=all) don't report the program's
+ * lifetime tables as leaked / still-reachable.
+ * ------------------------------------------------------------------*/
+static void free_all(void) {
+    if (g_file_bufs) {
+        for (int i = 0; i < g_file_cnt; i++) free(g_file_bufs[i]);
+        free(g_file_bufs);
+        g_file_bufs = NULL;
+    }
+    free(g_files); g_files = NULL; g_file_cnt = 0; g_file_cap = 0;
+    free(g_syms);  g_syms  = NULL; g_sym_cnt  = 0; g_sym_cap  = 0;
+    free(g_fdeps); g_fdeps = NULL; g_fdep_cnt = 0; g_fdep_cap = 0;
+    free(g_cdeps); g_cdeps = NULL; g_cdep_cnt = 0; g_cdep_cap = 0;
+    free(g_logs);  g_logs  = NULL; g_log_cnt  = 0; g_log_cap  = 0;
+    free(g_spans); g_spans = NULL; g_span_cnt = 0; g_span_cap = 0;
+}
+
+/* --------------------------------------------------------------------
+ * main
+ * ------------------------------------------------------------------*/
+static void usage(const char *prog) {
+    fprintf(stderr,
+        "SourceScope - Intelligent Source Code Dependency Analysis Engine\n\n"
+        "Usage:\n"
+        "  %s scan   <project_dir>\n"
+        "  %s search <project_dir> <name>\n"
+        "  %s impact <project_dir> <name>\n"
+        "  %s report <project_dir>\n",
+        prog, prog, prog, prog);
+}
+
+int main(int argc, char **argv) {
+    int rc = 0;
+
+    if (argc < 3) {
+        usage(argv[0]);
+        return 1; /* nothing allocated yet, nothing to free */
+    }
+
+    const char *cmd = argv[1];
+    const char *dir = argv[2];
+
+#ifdef _WIN32
+    if (_fullpath(g_project_root, dir, MAX_PATH_LEN) == NULL) {
+        fprintf(stderr, "error: cannot resolve project directory '%s'\n", dir);
+        return 1;
+    }
+#else
+    char resolved[PATH_MAX];
+    if (!realpath(dir, resolved)) {
+        fprintf(stderr, "error: cannot resolve project directory '%s'\n", dir);
+        return 1;
+    }
+    strncpy(g_project_root, resolved, MAX_PATH_LEN - 1);
+    g_project_root[MAX_PATH_LEN - 1] = '\0';
+#endif
+    ensure_db_dir();
+
+    if (strcmp(cmd, "scan") == 0) {
+        cmd_scan(g_project_root);
+    } else if (strcmp(cmd, "search") == 0) {
+        if (argc < 4) {
+            usage(argv[0]); rc = 1;
+        } else if (!load_tables()) {
+            printf("No database found. Run 'scan' first.\n"); rc = 1;
+        } else {
+            cmd_search(argv[3]);
+        }
+    } else if (strcmp(cmd, "impact") == 0) {
+        if (argc < 4) {
+            usage(argv[0]); rc = 1;
+        } else if (!load_tables()) {
+            printf("No database found. Run 'scan' first.\n"); rc = 1;
+        } else {
+            cmd_impact(argv[3]);
+        }
+    } else if (strcmp(cmd, "report") == 0) {
+        if (!load_tables()) {
+            printf("No database found. Run 'scan' first.\n"); rc = 1;
+        } else {
+            cmd_report(g_project_root);
+        }
+    } else {
+        usage(argv[0]);
+        rc = 1;
+    }
+
+    free_all();
+    return rc;
+}
